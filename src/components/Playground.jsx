@@ -1,10 +1,10 @@
-import { useCallback, useState, useEffect } from 'react';
-import { Spinner } from '@chakra-ui/react';
+import { useState, useEffect, useRef } from 'react';
+import { Button, HStack, Text } from '@chakra-ui/react';
 import ReactFlow, {
-  MiniMap,
   Controls,
   Background,
   MarkerType,
+  Panel,
   applyEdgeChanges,
   applyNodeChanges,
 } from 'reactflow';
@@ -15,165 +15,166 @@ import { ComponentMenu } from './ComponentMenu';
 import { StartButton } from './StartButton';
 import { InfoButton } from './InfoButton';
 
-import { VITE_WS_URL } from '../services/config.js'
-import { fetchSystem } from '../services/system.js';
+import { VITE_WS_URL } from '../services/config.js';
+import { fetchSystem, startSystem } from '../services/system.js';
 import { createEdge, deleteEdges } from '../services/edge.js';
 import { createNode, updateNodePosition, deleteNodes } from '../services/node.js';
 
-const styles = {
-  playground: {
-    height: '100vh',
-    width: '100vw',
-  },
-  spinner: {
-    position: 'fixed',
-    top: '50%',
-    left: '50%',
-    transform: 'translate(-50%, -50%)',
-  }
-};
-
-const nodeTypes = {
-  [NodeType]: Node
-};
-
+const nodeTypes = { [NodeType]: Node };
 const defaultEdgeOptions = {
   animated: true,
-  markerEnd: {
-    type: MarkerType.Arrow,
-    height: 40,
-    width: 40,
-  },
+  markerEnd: { type: MarkerType.Arrow, height: 40, width: 40 },
 };
+const retryDelays = [500, 1000, 2000, 4000];
 
-export function Playground({ systemID, createNewSystem }) {
-  const [nodes, setNodes] = useState(null);
-  const [edges, setEdges] = useState(null);
-  const [isLoading, setLoading] = useState(true)
+export function Playground({ system, onReload }) {
+  const { id } = system;
+  const [nodes, setNodes] = useState(system.nodes);
+  const [edges, setEdges] = useState(system.edges);
+  const [connection, setConnection] = useState('connecting');
+  const [error, setError] = useState(null);
+  const [starting, setStarting] = useState(false);
+  const controller = useRef(null);
+  const queue = useRef(Promise.resolve());
 
   useEffect(() => {
-    fetchSystem(systemID)
-      .then(system => {
-        setNodes(system.nodes);
-        setEdges(system.edges)
-        setLoading(false);
-      })
-      .catch(error => {
-        if (error.response.status === 404) {
-          console.log("system does not exist. creating system:");
-          createNewSystem();
-        } else {
-          console.error('error fetching system:', error);
-        }
-      })
+    controller.current = new AbortController();
+    const { signal } = controller.current;
+    let socket;
+    let timer;
+    let attempts = 0;
 
-    const ws = new WebSocket(`${VITE_WS_URL}/api/systems/${systemID}/metrics`);
-
-    ws.onopen = () => {
-      console.log('websocket connection opened:', systemID);
-    }
-
-    ws.onmessage = (event) => {
-      const messageData = JSON.parse(event.data);
-      // console.log('websocket message received:', messageData);
-
-      setNodes((prevNodes) => {
-        let newNodes = prevNodes.map(node => {
-          if (node.id === messageData.nodeId) {
-            return {
-              ...node,
-              data: {
-                ...node.data,
-                metrics: messageData.metrics,
-              }
-            };
-          } else {
-            return node;
-          }
-        });
-
-        return newNodes;
-      });
-    }
-
-    return () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.close();
+    function reconnect() {
+      if (signal.aborted) return;
+      if (attempts === retryDelays.length) {
+        setConnection('offline');
+        return;
       }
+      setConnection('reconnecting');
+      timer = setTimeout(async () => {
+        try {
+          await fetchSystem(id, signal);
+          if (!signal.aborted) connect();
+        } catch (requestError) {
+          if (signal.aborted) return;
+          if (requestError.response?.status === 404) {
+            onReload();
+            return;
+          }
+          reconnect();
+        }
+      }, retryDelays[attempts++]);
     }
 
-  }, [systemID]);
+    function connect() {
+      let openedAt = 0;
+      try {
+        socket = new WebSocket(`${VITE_WS_URL}/api/systems/${id}/metrics`);
+      } catch {
+        reconnect();
+        return;
+      }
+      socket.onopen = () => {
+        openedAt = Date.now();
+        setConnection('online');
+      };
+      socket.onclose = () => {
+        if (openedAt && Date.now() - openedAt >= 5000) attempts = 0;
+        reconnect();
+      };
+      socket.onmessage = event => {
+        let message;
+        try {
+          message = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (!message?.nodeId || !Array.isArray(message.metrics)) return;
+        setNodes(current => current.map(node => node.id === message.nodeId
+          ? { ...node, data: { ...node.data, metrics: message.metrics } }
+          : node));
+      };
+    }
 
+    timer = setTimeout(connect, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.current.abort();
+      if (socket) {
+        socket.onopen = socket.onclose = socket.onmessage = null;
+        socket.close();
+      }
+    };
+  }, [id, onReload]);
 
-  const onNodesChange = useCallback((changes) => {
-    setNodes((nds) => applyNodeChanges(changes, nds))
-  }, [systemID]);
-  const onEdgesChange = useCallback((changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), [systemID]);
-
-  const onConnect = useCallback(async (params) => {
-    createEdge(systemID, params).then(() => {
-      fetchSystem(systemID).then(updatedSystem => {
-        setNodes(updatedSystem.nodes);
-        setEdges(updatedSystem.edges);
-      });
+  function run(action) {
+    const signal = controller.current.signal;
+    // Keep edits in the same order as the visitor's actions.
+    queue.current = queue.current.then(async () => {
+      if (signal.aborted) return;
+      try {
+        setError(null);
+        await action(signal);
+      } catch (requestError) {
+        if (signal.aborted) return;
+        const { status, data } = requestError.response || {};
+        if ((status === 400 || status === 503) && typeof data === 'string' &&
+            !data.includes('<') && data.length < 200) {
+          setError({ message: data.trim(), reload: false });
+        } else {
+          setError({ message: 'Couldn’t complete that action.', reload: true });
+        }
+      }
     });
-  }, [systemID]);
-
-  const onEdgesDelete = useCallback(async (edgesToDelete) => {
-    deleteEdges(systemID, edgesToDelete).then(() => {
-      fetchSystem(systemID).then(updatedSystem => {
-        setNodes(updatedSystem.nodes);
-        setEdges(updatedSystem.edges);
-      });
-    })
-  }, [systemID]);
-
-  const addNode = useCallback(async (nodeData) => {
-    createNode(systemID, nodeData).then(() => {
-      fetchSystem(systemID).then(updatedSystem => {
-        setNodes(updatedSystem.nodes);
-        setEdges(updatedSystem.edges);
-      });
-    });
-  }, [systemID]);
-
-  const onNodesDelete = useCallback(async (nodesToDelete) => {
-    deleteNodes(systemID, nodesToDelete).then(() => {
-      fetchSystem(systemID).then(updatedSystem => {
-        setNodes(updatedSystem.nodes);
-        setEdges(updatedSystem.edges);
-      });
-    });
-  }, [systemID]);
-
-  const onNodeDragStop = useCallback(async (event, node) => {
-    updateNodePosition(systemID, node.id, node.position);
-  }, [systemID]);
-
-  if (isLoading) {
-    return <Spinner style={styles.spinner} />
+    return queue.current;
   }
 
+  function start() {
+    setStarting(true);
+    run(signal => startSystem(id, signal)).then(() => setStarting(false));
+  }
+
+  const connectionMessage = {
+    reconnecting: 'Reconnecting to simulation…',
+    offline: 'Simulation connection lost.',
+  }[connection];
+
   return (
-    <div style={styles.playground}>
+    <div style={{ height: '100vh', width: '100vw' }}>
       <ReactFlow
         nodeTypes={nodeTypes}
         nodes={nodes}
         edges={edges}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onConnect={onConnect}
-        onNodeDragStop={onNodeDragStop}
-        onNodesDelete={onNodesDelete}
-        onEdgesDelete={onEdgesDelete}
+        onNodesChange={changes => setNodes(current => applyNodeChanges(changes, current))}
+        onEdgesChange={changes => setEdges(current => applyEdgeChanges(changes, current))}
+        onConnect={params => run(async signal => {
+          const edge = await createEdge(id, params, signal);
+          setEdges(current => [...current, edge]);
+        })}
+        onNodeDragStop={(_, node) => run(signal => updateNodePosition(id, node.id, node.position, signal))}
+        onNodesDelete={removed => run(async signal => {
+          await deleteNodes(id, removed, signal);
+          const ids = new Set(removed.map(node => node.id));
+          setEdges(current => current.filter(edge => !ids.has(edge.source) && !ids.has(edge.target)));
+        })}
+        onEdgesDelete={removed => run(signal => deleteEdges(id, removed, signal))}
         defaultEdgeOptions={defaultEdgeOptions}
       >
-
-        <ComponentMenu onAddNode={addNode} />
-        <StartButton systemId={systemID} />
-        <InfoButton></InfoButton>
+        <ComponentMenu onAddNode={data => run(async signal => {
+          const node = await createNode(id, data, signal);
+          setNodes(current => [...current, node]);
+        })} />
+        <StartButton onClick={start} disabled={connection !== 'online' || starting} />
+        <InfoButton />
+        {(error || connectionMessage) && (
+          <Panel position="top-right">
+            <HStack bg="white" boxShadow="sm" p={3} role={error || connection === 'offline' ? 'alert' : 'status'}>
+              <Text>{error?.message || connectionMessage}</Text>
+              {(error?.reload || connection === 'offline') && <Button onClick={onReload}>Retry</Button>}
+            </HStack>
+          </Panel>
+        )}
         <Controls />
-        {/* <MiniMap /> */}
         <Background variant="dots" gap={12} size={1} />
       </ReactFlow>
     </div>

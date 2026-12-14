@@ -15,3 +15,7 @@ Backend - https://github.com/adityaranganathan/systemdesigner
 - **React.js** for UI.
 - **Chakra UI** for design.
 - **Golang** for backend
+
+## Run and build
+
+Run `npm ci` and `npm run dev`. The development build expects the Go API at `http://localhost:5000`. Run `npm run build` for the production bundle. nginx serves `dist/` and proxies `/api/` on the same origin. See the [backend deployment instructions](https://github.com/adityaranganathan/systemdesigner) for the service, health check, and rollback.

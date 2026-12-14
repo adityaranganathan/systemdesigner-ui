@@ -1,36 +1,16 @@
-import axios from "axios";
+import { api } from './config.js';
+import { NodeType } from '../components/Node';
 
-import { NodeType } from "../components/Node";
+export async function fetchSystem(systemId, signal) {
+  const { data } = await api.get(`/api/systems/${systemId}`, { signal });
+  return { ...data, nodes: data.nodes.map(node => ({ ...node, type: NodeType })) };
+}
 
-import { VITE_API_URL } from './config.js'
+export async function createSystem(signal) {
+  const { data } = await api.post('/api/systems', undefined, { signal });
+  return data;
+}
 
-export async function fetchSystem(systemId)  {
-  let response = await axios.get(`${VITE_API_URL}/api/systems/${systemId}`)
-  if (response.status != 200){
-    return new Error(response.statusText)
-  }
-
-  for (let node of response.data.nodes){
-    node.type = NodeType
-  }
-
-  return response.data
-};
-
-export async function createSystem()  {
-  let response = await axios.post(`${VITE_API_URL}/api/systems`)
-  if (response.status != 201){
-    return new Error(response.statusText)
-  }
-
-  return response.data
-};
-
-export async function startSystem(systemId) {
-  let response = await axios.put(`${VITE_API_URL}/api/systems/${systemId}/start`)
-  if (response.status != 200){
-    return new Error(response.statusText)
-  }
-
-  return
+export async function startSystem(systemId, signal) {
+  await api.put(`/api/systems/${systemId}/start`, undefined, { signal });
 }

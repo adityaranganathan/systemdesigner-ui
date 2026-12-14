@@ -2,8 +2,6 @@ import { Button, Icon } from '@chakra-ui/react';
 import { BsPlayFill } from "react-icons/bs";
 import { Panel } from 'reactflow';
 
-import { startSystem } from '../services/system';
-
 const styles = {
     button: {
         position: "fixed",
@@ -15,14 +13,10 @@ const styles = {
     },
 };
 
-export function StartButton({ systemId }) {
-    const onClick = () => {
-        startSystem(systemId);
-    };
-
+export function StartButton({ onClick, disabled }) {
     return (
         <Panel position="bottom-center">
-            <Button style={styles.button} onClick={onClick}>
+            <Button style={styles.button} onClick={onClick} isDisabled={disabled} aria-label="Start simulation">
                 <Icon as={BsPlayFill} boxSize={"1.75rem"} />
             </Button>
         </Panel>
